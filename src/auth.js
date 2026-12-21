@@ -7,21 +7,68 @@ import { getDb, userIdFilter, safeUser } from "./db.js";
  * Express contains NO Better Auth code — it only verifies signatures via JWKS.
  * The remote JWKS resolver is created ONCE at module scope so `jose` caches keys.
  */
-let jwks = null;
-function getJwks() {
-  if (!config.authJwksUrl) return null;
-  if (!jwks) jwks = createRemoteJWKSet(new URL(config.authJwksUrl));
-  return jwks;
+let remoteJwksSets = null;
+let workingJwksIndex = -1; // index of the endpoint that last verified successfully
+function getRemoteJwksSets() {
+  if (!remoteJwksSets) {
+    remoteJwksSets = config.authJwksUrls
+      .map((u) => {
+        try {
+          return createRemoteJWKSet(new URL(u));
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  }
+  return remoteJwksSets;
+}
+
+/** Endpoint/network problems mean "try the next JWKS candidate"; anything else
+ * (bad signature, expired, wrong iss/aud/alg) is definitive for the token. */
+function isEndpointProblem(err) {
+  const msg = err?.message || "";
+  const causeText = `${err?.cause?.code || ""} ${err?.cause?.message || ""}`;
+  return (
+    err?.code === "ERR_JWKS_NO_MATCHING_KEY" ||
+    err?.code === "ERR_JWKS_TIMEOUT" ||
+    /Expected 200 OK from the JSON Web Key Set/i.test(msg) ||
+    /fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|timed? ?out/i.test(msg) ||
+    /fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|timed? ?out/i.test(causeText)
+  );
 }
 
 export async function verifyToken(token) {
-  const resolver = getJwks();
-  if (!resolver) throw new Error("AUTH_JWKS_URL_NOT_CONFIGURED");
-  const opts = { algorithms: [config.authJwtAlgorithm] };
+  const sets = getRemoteJwksSets();
+  if (!sets.length) {
+    const err = new Error("No JWKS endpoint configured");
+    err.code = "AUTH_NOT_CONFIGURED";
+    throw err;
+  }
+  const opts = { algorithms: config.authJwtAlgorithms };
   if (config.authIssuer) opts.issuer = config.authIssuer;
   if (config.authAudience) opts.audience = config.authAudience;
-  const { payload } = await jwtVerify(token, resolver, opts);
-  return payload;
+
+  const order = sets.map((_, i) => i);
+  if (workingJwksIndex >= 0) {
+    order.splice(order.indexOf(workingJwksIndex), 1);
+    order.unshift(workingJwksIndex);
+  }
+  let lastEndpointErr = null;
+  for (const i of order) {
+    try {
+      const { payload } = await jwtVerify(token, sets[i], opts);
+      workingJwksIndex = i;
+      return payload;
+    } catch (err) {
+      if (!isEndpointProblem(err)) throw err; // definitive token failure
+      lastEndpointErr = err;
+    }
+  }
+  const err = new Error("All JWKS endpoints unreachable or returned no matching key");
+  err.code = "AUTH_JWKS_UNREACHABLE";
+  err.cause = lastEndpointErr;
+  throw err;
 }
 
 export async function loadDbUser(userId) {
@@ -35,16 +82,29 @@ export async function loadDbUser(userId) {
 /** Verify Bearer JWT, attach req.auth {userId,payload} and req.dbUser (trusted MongoDB record). */
 export async function authenticateJWT(req, res, next) {
   try {
-    const header = req.headers.authorization || "";
-    if (!header.startsWith("Bearer ")) {
+    const match = /^Bearer\s+(.+)$/i.exec((req.headers.authorization || "").trim());
+    if (!match) {
       return res.status(401).json({ success: false, message: "Authentication required" });
     }
-    const token = header.slice(7).trim();
+    const token = match[1].trim();
     if (!token) return res.status(401).json({ success: false, message: "Invalid token" });
     let payload;
     try {
       payload = await verifyToken(token);
-    } catch {
+    } catch (err) {
+      // Fail closed, but do not mask server misconfiguration as a bad token:
+      // missing/unreachable JWKS is a deployment problem (500/503), while a
+      // genuinely invalid/expired token stays 401. Reasons are logged without
+      // ever logging the token itself.
+      if (err.code === "AUTH_NOT_CONFIGURED") {
+        console.error("[auth] JWKS not configured: set AUTH_JWKS_URL or FRONTEND_URL");
+        return res.status(500).json({ success: false, message: "Authentication is not configured on the server" });
+      }
+      if (err.code === "AUTH_JWKS_UNREACHABLE") {
+        console.error("[auth] JWKS unreachable:", err.cause?.code || err.cause?.message || "unknown");
+        return res.status(503).json({ success: false, message: "Authentication service unavailable" });
+      }
+      console.error("[auth] token verification failed:", err.code || err.name, err.message);
       return res.status(401).json({ success: false, message: "Invalid or expired authentication token" });
     }
     if (!payload.sub) return res.status(401).json({ success: false, message: "Invalid authentication token" });
