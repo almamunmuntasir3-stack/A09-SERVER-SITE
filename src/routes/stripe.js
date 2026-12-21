@@ -17,6 +17,16 @@ async function updateUserPremium(db, userId, fields) {
   await db.collection("user").updateOne(userIdFilter(userId), { $set: { ...fields, updatedAt: new Date() } });
 }
 
+/**
+ * Current period end for a subscription. In the installed Stripe API version
+ * (stripe@23 / API 2026-12-16) `current_period_end` lives on the subscription
+ * ITEM, not on the subscription object; fall back to the legacy top-level field.
+ */
+function subscriptionPeriodEnd(sub) {
+  const end = sub?.items?.data?.[0]?.current_period_end ?? sub?.current_period_end ?? null;
+  return end ? new Date(end * 1000) : null;
+}
+
 /** Reconcile a user's premium state from their real Stripe subscription (never from frontend). */
 async function syncFromStripe(db, user) {
   const subId = user.stripeSubscriptionId || user.subscriptionId;
@@ -24,7 +34,7 @@ async function syncFromStripe(db, user) {
   try {
     const sub = await stripe().subscriptions.retrieve(subId);
     const active = sub.status === "active" || sub.status === "trialing";
-    const periodEnd = sub.current_period_end ? new Date(sub.current_period_end * 1000) : null;
+    const periodEnd = subscriptionPeriodEnd(sub);
     await updateUserPremium(db, String(user._id), {
       premium: active,
       subscriptionStatus: sub.status,
@@ -38,6 +48,7 @@ async function syncFromStripe(db, user) {
 
 r.post("/create-checkout-session", authenticateJWT, requireVendor, async (req, res, next) => {
   try {
+    if (!config.stripePriceId) return fail(res, 500, "Stripe price is not configured");
     if (isPremium(req.dbUser)) return fail(res, 409, "Vendor is already Premium");
     const db = await getDb();
     const user = await syncFromStripe(db, req.dbUser);
@@ -55,7 +66,10 @@ r.post("/create-checkout-session", authenticateJWT, requireVendor, async (req, r
         allow_promotion_codes: false,
         subscription_data: { metadata: { userId: String(user._id), email } },
       },
-      { idempotencyKey: `premium-checkout-${user._id}` }
+      // Timestamped so a retry after cancelling an earlier session (Stripe keeps
+      // idempotency keys for ~24h) creates a fresh session instead of returning
+      // the cancelled/expired one.
+      { idempotencyKey: `premium-checkout-${user._id}-${Date.now()}` }
     );
     ok(res, { url: session.url, sessionId: session.id }, "Checkout session created");
   } catch (e) { next(e); }
@@ -155,7 +169,7 @@ export async function stripeWebhook(req, res) {
             subscriptionStatus: sub?.status || "active",
             stripeSubscriptionId: sub?.id || full.subscription || null,
             subscriptionId: sub?.id || full.subscription || null,
-            subscriptionCurrentPeriodEnd: sub?.current_period_end ? new Date(sub.current_period_end * 1000) : null,
+            subscriptionCurrentPeriodEnd: subscriptionPeriodEnd(sub),
             stripeCheckoutSessionId: session.id,
             premiumVerifiedAt: now,
           });
@@ -170,14 +184,17 @@ export async function stripeWebhook(req, res) {
           premium: active,
           subscriptionStatus: sub.status,
           stripeSubscriptionId: sub.id, subscriptionId: sub.id,
-          subscriptionCurrentPeriodEnd: sub.current_period_end ? new Date(sub.current_period_end * 1000) : null,
+          subscriptionCurrentPeriodEnd: subscriptionPeriodEnd(sub),
           premiumVerifiedAt: new Date(),
         });
       }
     } else if (event.type === "invoice.payment_failed") {
       const inv = event.data.object;
-      const userId = inv.subscription_details?.metadata?.userId || inv.metadata?.userId;
-      if (userId && inv.subscription) {
+      // Current Stripe API: parent.subscription_details.{metadata,subscription}.
+      // Legacy top-level fields kept as fallback for older webhook payloads.
+      const details = inv.parent?.subscription_details || inv.subscription_details;
+      const userId = details?.metadata?.userId || inv.metadata?.userId;
+      if (userId && details?.subscription) {
         await updateUserPremium(db, userId, { premium: false, subscriptionStatus: "past_due", updatedAt: new Date() });
       }
     }

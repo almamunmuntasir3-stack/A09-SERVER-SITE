@@ -1,8 +1,8 @@
 import { Router } from "express";
 import { ObjectId } from "mongodb";
-import { getDb } from "../db.js";
+import { getDb, toId } from "../db.js";
 import { authenticateJWT, requireVendor, requireAdmin, isPremium } from "../auth.js";
-import { ok, fail, parsePaging } from "../helpers.js";
+import { ok, fail, parsePaging, escapeRegExp } from "../helpers.js";
 import { categories } from "../config.js";
 
 const r = Router();
@@ -23,8 +23,11 @@ function cleanProduct(body, existing = {}) {
 }
 
 async function findProduct(db, id) {
-  try { return await db.collection("products").findOne({ _id: new ObjectId(id) }); }
-  catch { return db.collection("products").findOne({ _id: String(id) }); }
+  // toId() returns an ObjectId only for valid ObjectId strings; anything else
+  // stays a string _id. (Previous try/catch also swallowed real DB errors.)
+  const oid = toId(id);
+  const filter = oid instanceof ObjectId ? { _id: oid } : { _id: String(id) };
+  return db.collection("products").findOne(filter);
 }
 
 // Public approved list with search/filter/sort/pagination
@@ -34,7 +37,7 @@ r.get("/", async (req, res, next) => {
     const { page, limit, skip } = parsePaging(req, 12);
     const filter = { status: "approved" };
     if (req.query.category) filter.category = req.query.category;
-    if (req.query.search) filter.name = { $regex: String(req.query.search), $options: "i" };
+    if (req.query.search) filter.name = { $regex: escapeRegExp(req.query.search), $options: "i" };
     const price = {};
     const min = Number(req.query.minPrice), max = Number(req.query.maxPrice);
     if (Number.isFinite(min) && req.query.minPrice) price.$gte = min;
@@ -124,7 +127,7 @@ r.get("/admin/all", authenticateJWT, requireAdmin, async (req, res, next) => {
     const db = await getDb();
     const filter = {};
     if (req.query.status) filter.status = req.query.status;
-    if (req.query.search) filter.name = { $regex: String(req.query.search), $options: "i" };
+    if (req.query.search) filter.name = { $regex: escapeRegExp(req.query.search), $options: "i" };
     const { page, limit, skip } = parsePaging(req);
     const total = await db.collection("products").countDocuments(filter);
     const items = await db.collection("products").find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray();

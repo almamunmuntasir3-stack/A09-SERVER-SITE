@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { getDb, safeUser } from "../db.js";
 import { authenticateJWT, requireAdmin, isPremium } from "../auth.js";
-import { ok, fail, parsePaging } from "../helpers.js";
+import { ok, fail, parsePaging, escapeRegExp } from "../helpers.js";
 
 const r = Router();
 
@@ -75,9 +75,10 @@ r.get("/admin/all", authenticateJWT, requireAdmin, async (req, res, next) => {
     if (req.query.role) filter.role = req.query.role;
     if (req.query.premium === "true") filter.premium = true;
     if (req.query.premium === "false") filter.premium = { $ne: true };
+    const search = escapeRegExp(req.query.search);
     if (req.query.search) filter.$or = [
-      { name: { $regex: String(req.query.search), $options: "i" } },
-      { email: { $regex: String(req.query.search), $options: "i" } },
+      { name: { $regex: search, $options: "i" } },
+      { email: { $regex: search, $options: "i" } },
     ];
     const { page, limit, skip } = parsePaging(req);
     const total = await db.collection("user").countDocuments(filter);

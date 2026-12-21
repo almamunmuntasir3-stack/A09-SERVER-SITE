@@ -10,9 +10,15 @@ export function parsePaging(req, defLimit = 20, max = 100) {
   return { page, limit, skip: (page - 1) * limit };
 }
 
+/** Escape user input before using it in a MongoDB $regex (prevents invalid-regex 500s). */
+export const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 export function errHandler(err, req, res, next) {
   if (err && err.name === "MongoServerError" && err.code === 11000) {
     return res.status(409).json({ success: false, message: "Duplicate record" });
+  }
+  if (err?.type === "entity.parse.failed") {
+    return res.status(400).json({ success: false, message: "Invalid JSON in request body" });
   }
   const status = err.status || 500;
   if (status >= 500) console.error("[error]", err.message);

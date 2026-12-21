@@ -1,18 +1,22 @@
 import { Router } from "express";
 import { ObjectId } from "mongodb";
-import { getDb } from "../db.js";
+import { getDb, toId } from "../db.js";
 import { authenticateJWT, requireVendor, requireAdmin } from "../auth.js";
-import { ok, fail, parsePaging } from "../helpers.js";
+import { ok, fail, parsePaging, escapeRegExp } from "../helpers.js";
 
 const r = Router();
 
+// toId() returns an ObjectId only for valid ObjectId strings; anything else
+// stays a string _id. (Previous try/catch also swallowed real DB errors.)
+function oidFilter(id) {
+  const oid = toId(id);
+  return oid instanceof ObjectId ? { _id: oid } : { _id: String(id) };
+}
 async function findOrder(db, id) {
-  try { return await db.collection("orders").findOne({ _id: new ObjectId(id) }); }
-  catch { return db.collection("orders").findOne({ _id: String(id) }); }
+  return db.collection("orders").findOne(oidFilter(id));
 }
 async function findProduct(db, id) {
-  try { return await db.collection("products").findOne({ _id: new ObjectId(id) }); }
-  catch { return db.collection("products").findOne({ _id: String(id) }); }
+  return db.collection("products").findOne(oidFilter(id));
 }
 
 const transitions = {
@@ -26,7 +30,7 @@ r.post("/", authenticateJWT, async (req, res, next) => {
     const body = req.body || {};
     const productId = body.productId || body.menuItemId;
     if (!productId) return fail(res, 400, "productId is required");
-    const quantity = Number(body.quantity || 1);
+    const quantity = Number(body.quantity ?? 1);
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) return fail(res, 400, "Quantity must be 1-50");
     const deliveryDate = String(body.deliveryDate || "").trim();
     const deliveryAddress = String(body.deliveryAddress || "").trim();
@@ -107,10 +111,11 @@ r.get("/admin/all", authenticateJWT, requireAdmin, async (req, res, next) => {
     const db = await getDb();
     const filter = {};
     if (req.query.status) filter.status = req.query.status;
+    const search = escapeRegExp(req.query.search);
     if (req.query.search) filter.$or = [
-      { productName: { $regex: String(req.query.search), $options: "i" } },
-      { customerName: { $regex: String(req.query.search), $options: "i" } },
-      { customerEmail: { $regex: String(req.query.search), $options: "i" } },
+      { productName: { $regex: search, $options: "i" } },
+      { customerName: { $regex: search, $options: "i" } },
+      { customerEmail: { $regex: search, $options: "i" } },
     ];
     const { page, limit, skip } = parsePaging(req);
     const total = await db.collection("orders").countDocuments(filter);

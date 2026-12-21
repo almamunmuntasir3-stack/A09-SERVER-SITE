@@ -83,7 +83,11 @@ export async function ensureIndexes(db) {
     db.collection("stripe_events").createIndex({ eventId: 1 }, { unique: true }),
     db.collection("user").createIndex({ email: 1 }, { unique: true, sparse: true }),
   ];
-  await Promise.allSettled(jobs);
+  const results = await Promise.allSettled(jobs);
+  for (const r of results) {
+    if (r.status === "rejected") console.error("[ensureIndexes]", r.reason?.message);
+  }
+  return results;
 }
 
 export function safeUser(u) {
