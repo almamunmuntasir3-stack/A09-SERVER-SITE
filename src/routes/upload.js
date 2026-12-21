@@ -29,14 +29,30 @@ function rateLimit(req, res, next) {
 async function handleUpload(req, res, next) {
   try {
     if (!req.file) return fail(res, 400, "No image file provided");
-    if (!config.imgbbApiKey) return fail(res, 500, "Image upload is not configured");
+    if (!config.imgbbApiKey) {
+      console.error("[upload] IMGBB_API_KEY is not configured on the server");
+      return fail(res, 500, "Image upload is not configured");
+    }
     const form = new FormData();
     form.append("image", new Blob([req.file.buffer], { type: req.file.mimetype }), req.file.originalname || "image.jpg");
-    const resp = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(config.imgbbApiKey)}`, {
-      method: "POST", body: form,
-    });
+    let resp;
+    try {
+      resp = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(config.imgbbApiKey)}`, {
+        method: "POST", body: form, signal: AbortSignal.timeout(30000),
+      });
+    } catch (e) {
+      console.error("[upload] ImgBB request failed:", e.name, e.cause?.code || e.message);
+      return fail(res, 502, "Image upload service unavailable");
+    }
     const json = await resp.json().catch(() => ({}));
-    if (!resp.ok || !json?.data?.url) return fail(res, 502, "Image upload failed");
+    if (!resp.ok || !json?.data?.url) {
+      const upstream = typeof json?.error?.message === "string" ? json.error.message : "";
+      const detail = upstream
+        ? upstream.split(config.imgbbApiKey).join("[redacted]").slice(0, 200)
+        : "";
+      console.error("[upload] ImgBB rejected upload, status:", resp.status, detail || "(no detail)");
+      return fail(res, 502, detail ? `Image upload failed: ${detail}` : "Image upload failed", detail ? { detail } : undefined);
+    }
     ok(res, { url: json.data.url, displayUrl: json.data.display_url || json.data.url }, "Image uploaded");
   } catch (e) { next(e); }
 }
