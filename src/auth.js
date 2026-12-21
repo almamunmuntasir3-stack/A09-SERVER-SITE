@@ -55,17 +55,26 @@ export async function verifyToken(token) {
     order.unshift(workingJwksIndex);
   }
   let lastEndpointErr = null;
+  let fetchedJwksOk = false; // at least one endpoint served a JWKS document
   for (const i of order) {
     try {
       const { payload } = await jwtVerify(token, sets[i], opts);
       workingJwksIndex = i;
       return payload;
     } catch (err) {
+      if (err?.code === "ERR_JWKS_NO_MATCHING_KEY") {
+        // The endpoint responded with a JWKS, just not this token's key.
+        // Try remaining candidates; if none has the key, the token is invalid.
+        fetchedJwksOk = true;
+        lastEndpointErr = err;
+        continue;
+      }
       if (!isEndpointProblem(err)) throw err; // definitive token failure
       lastEndpointErr = err;
     }
   }
-  const err = new Error("All JWKS endpoints unreachable or returned no matching key");
+  if (fetchedJwksOk) throw lastEndpointErr; // definitive: unknown signing key -> 401
+  const err = new Error("All JWKS endpoints unreachable");
   err.code = "AUTH_JWKS_UNREACHABLE";
   err.cause = lastEndpointErr;
   throw err;
